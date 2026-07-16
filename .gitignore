@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+*.pyo
+knowledge/indexes/
+*.faiss
+*.pkl
+.env
+*.pdf
