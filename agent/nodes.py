@@ -10,32 +10,14 @@ import re
 import logging
 from typing import Any, Dict, List
 
-import openai
-
-from config import (
-    DEEPSEEK_API_KEY, DEEPSEEK_BASE_URL, DEEPSEEK_MODEL,
-    LLM_TEMPERATURE, LLM_MAX_TOKENS,
-)
+from config import LLM_TEMPERATURE, LLM_MAX_TOKENS
+from agent.model import llm_call
 from agent.prompts import (
     INTENT_CLASSIFIER_PROMPT, SYSTEM_PROMPT, RAG_GENERATION_PROMPT,
 )
 from agent.tools import retriever
 
 logger = logging.getLogger(__name__)
-
-# ==================== DeepSeek 客户端 ====================
-
-_client: openai.AsyncOpenAI = None
-
-
-def get_client() -> openai.AsyncOpenAI:
-    global _client
-    if _client is None:
-        _client = openai.AsyncOpenAI(
-            api_key=DEEPSEEK_API_KEY,
-            base_url=DEEPSEEK_BASE_URL,
-        )
-    return _client
 
 
 # ==================== JSON 提取工具 ====================
@@ -111,19 +93,14 @@ async def classify_intent(state: Dict[str, Any]) -> Dict[str, Any]:
     logger.info(f"[意图识别] 用户问题: {user_query[:80]}...")
 
     # 调用 DeepSeek 做意图分类
-    client = get_client()
     prompt = INTENT_CLASSIFIER_PROMPT.replace("{user_query}", user_query)
 
     try:
-        response = await client.chat.completions.create(
-            model=DEEPSEEK_MODEL,
-            messages=[
-                {"role": "user", "content": prompt},
-            ],
+        raw_output = await llm_call(
+            messages=[{"role": "user", "content": prompt}],
             temperature=0.1,  # 低温度，确保分类稳定
             max_tokens=256,
         )
-        raw_output = response.choices[0].message.content.strip()
         result = _extract_json(raw_output)
 
         domain = result.get("domain", "other")
@@ -176,6 +153,7 @@ async def retrieve(state: Dict[str, Any]) -> Dict[str, Any]:
     retrieved_chunks = []
     articles = []
     law_name = ""
+    retrieved_articles_detail = []  # ← 用于前端法条卡片渲染
 
     for doc in docs:
         retrieved_chunks.append(doc.page_content)
@@ -184,6 +162,11 @@ async def retrieve(state: Dict[str, Any]) -> Dict[str, Any]:
             law_name = meta["law_name"]
         if meta.get("article"):
             articles.append(meta["article"])
+        retrieved_articles_detail.append({
+            "law_name": meta.get("law_name", ""),
+            "article": meta.get("article", ""),
+            "content": doc.page_content,
+        })
 
     logger.info(f"[检索] 命中 {len(docs)} 条结果, 涉及法条: {articles[:5]}...")
 
@@ -191,6 +174,7 @@ async def retrieve(state: Dict[str, Any]) -> Dict[str, Any]:
         "retrieved_docs": retrieved_chunks,
         "articles": articles,
         "law_name": law_name,
+        "retrieved_articles_detail": retrieved_articles_detail,
     }
 
 
@@ -228,14 +212,12 @@ async def generate(state: Dict[str, Any]) -> Dict[str, Any]:
     logger.info(f"[生成] 检索到 {len(retrieved_docs)} 条，总长度 {len(chunks_text)} 字符")
 
     # 调用 DeepSeek 生成回答
-    client = get_client()
     rag_prompt = RAG_GENERATION_PROMPT.replace("{user_query}", user_query).replace(
         "{retrieved_chunks}", chunks_text
     )
 
     try:
-        response = await client.chat.completions.create(
-            model=DEEPSEEK_MODEL,
+        answer = await llm_call(
             messages=[
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": rag_prompt},
@@ -243,7 +225,6 @@ async def generate(state: Dict[str, Any]) -> Dict[str, Any]:
             temperature=LLM_TEMPERATURE,
             max_tokens=LLM_MAX_TOKENS,
         )
-        answer = response.choices[0].message.content
 
         logger.info(f"[生成] 回答长度 {len(answer)} 字符")
         return {"final_answer": answer}
